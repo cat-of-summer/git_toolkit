@@ -1614,7 +1614,7 @@ jobs:
 
           __GT_SSH_OK=0
           if command -v ssh >/dev/null 2>&1; then
-            if ssh -T -o BatchMode=yes -o StrictHostKeyChecking=no \
+            if ssh -n -T -o BatchMode=yes -o StrictHostKeyChecking=no \
                    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 \
                    git@github.com 2>&1 | grep -q 'successfully authenticated'; then
               __GT_SSH_OK=1
