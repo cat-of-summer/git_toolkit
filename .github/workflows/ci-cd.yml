@@ -1525,7 +1525,10 @@ jobs:
 
           GT_SSH="$RUNNER_TEMP/gt-ssh"
           GT_AUTH_MODE=""
-          SSH_COMMON=(-o StrictHostKeyChecking=no -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+          # Old servers (e.g. nichost) offer only ssh-rsa host keys and verify only ssh-rsa key signatures,
+          # which current OpenSSH disables. "+" appends ssh-rsa to the defaults, so modern servers still
+          # negotiate ed25519 / rsa-sha2; host keys are not checked anyway (StrictHostKeyChecking=no).
+          SSH_COMMON=(-o StrictHostKeyChecking=no -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 
           IS_PEM=0
           case "$(head -n 1 "$TMP_KEY")" in
