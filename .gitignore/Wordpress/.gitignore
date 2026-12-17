@@ -131,6 +131,7 @@ backup_*/
 # so individual custom plugins can be re-included, e.g.:
 # !/wp-content/plugins/my-plugin/
 # !/wp-content/plugins/my-plugin/**
+!/wp-content/plugins/
 /wp-content/plugins/*
 # (redundant but explicit)
 !/wp-content/plugins/index.php
