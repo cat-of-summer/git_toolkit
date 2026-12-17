@@ -127,10 +127,21 @@ backup_*/
 !/wp-content/themes/
 !/wp-content/themes/**
 
-# do NOT track plugins
-/wp-content/plugins/
+# do NOT track plugins by default; ignore contents (not the dir itself),
+# so individual custom plugins can be re-included, e.g.:
+# !/wp-content/plugins/my-plugin/
+# !/wp-content/plugins/my-plugin/**
+/wp-content/plugins/*
 # (redundant but explicit)
 !/wp-content/plugins/index.php
+
+# project code: track migrations, commands, api
+!/wp-content/migrations/
+!/wp-content/migrations/**
+!/wp-content/commands/
+!/wp-content/commands/**
+!/wp-content/api/
+!/wp-content/api/**
 
 # optional: track must-use plugins (uncomment if you want them in repo)
 # !/wp-content/mu-plugins/
