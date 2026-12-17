@@ -133,8 +133,6 @@ backup_*/
 # !/wp-content/plugins/my-plugin/**
 !/wp-content/plugins/
 /wp-content/plugins/*
-# (redundant but explicit)
-!/wp-content/plugins/index.php
 
 # project code: track migrations, commands, api
 !/wp-content/migrations/
