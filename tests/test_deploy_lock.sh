@@ -455,13 +455,10 @@ check_eq "пересозданная база снова 0777" 777 "$(stat -c %a
 check_eq "база не создаётся — код 2" 2 "$?"
 if has "$T/nobase.log" "cannot create"; then pass "ошибка о базе понятная"; else fail "ошибка о базе понятная" "$(cat "$T/nobase.log")"; fi
 
-# --- место замка по FTP: имя из DEPLOY_PATH и спуск только при отказе сервера ----------------------
-U="4c748150-af08-5847-827b-a0f87c5a0f95"
-check_eq "uuid: v5 от DEPLOY_PATH (uuidgen --sha1 --namespace @url)" "$U" "$(lk_path_uuid www/site)"
-for v in /www/site www/site/ ./www//site www/./site; do
-  check_eq "uuid: '$v' — то же имя" "$U" "$(lk_path_uuid "$v")"
-done
-if [ "$(lk_path_uuid www/other)" != "$U" ]; then pass "uuid: другой путь — другое имя"; else fail "uuid: другой путь — другое имя"; fi
+# --- место замка по FTP: имя из DEPLOY_USER и спуск только при отказе сервера ----------------------
+U="523120cd-172d-5016-b792-23aaa197e170"
+check_eq "uuid: v5 от DEPLOY_USER (uuidgen --sha1 --namespace @url)" "$U" "$(lk_ftp_uuid ftpu)"
+if [ "$(lk_ftp_uuid other)" != "$U" ]; then pass "uuid: другой аккаунт — другое имя"; else fail "uuid: другой аккаунт — другое имя"; fi
 
 in_dp() { ( LK_BASE="$1" DEPLOY_PATH="$2"; lk_base_in_deploy_path ); }
 check_eq "замок внутри DEPLOY_PATH" "x" "$(in_dp www/site/x /www/site/)"
@@ -471,11 +468,14 @@ check_eq "сосед с общим префиксом — не внутри" "" 
 
 # Вместо сервера: $OKDIR — единственный каталог с записью, $SAY — ответ вместо отказа.
 pick_fake() {
-  ( LK_TRANSPORT=ftp LK_BASE="" DEPLOY_PATH="$1" OKDIR="$2" SAY="${3:-}"
+  ( LK_TRANSPORT=ftp LK_BASE="" LK_FTP_USER=ftpu DEPLOY_PATH="$1" OKDIR="$2" SAY="${3:-}" SAY_TIMES="${4:-99}"
+    : > "$T/pick.calls"
+    lk_sleep() { :; }
     lk__ftp() {
       cat >/dev/null
-      [ -z "$SAY" ] || { echo "$SAY"; return 1; }
-      [ "${LK_BASE%"$(lk_path_uuid "$DEPLOY_PATH")"}" != "$OKDIR" ] || return 0
+      echo x >> "$T/pick.calls"
+      if [ -n "$SAY" ] && [ "$(wc -l < "$T/pick.calls")" -le "$SAY_TIMES" ]; then echo "$SAY"; return 1; fi
+      [ "${LK_BASE%"$U"}" != "$OKDIR" ] || return 0
       printf 'mkdir: Access failed: 550 Denied\nchmod: Access failed: 550 No\ncd: Access failed: 550 No such\n'
       return 1
     }
@@ -486,8 +486,13 @@ check_eq "место: корень аккаунта" "$U" "$(pick_fake www/site 
 check_eq "место: на уровень ниже" "www/$U" "$(pick_fake www/site www/)"
 check_eq "место: сам DEPLOY_PATH" "/www/site/$U" "$(pick_fake /www/site /www/site/)"
 check_eq "место: нигде нельзя — код 2" "code 2" "$(pick_fake www/site nowhere)"
-check_eq "место: обрыв связи не уводит ниже" "code 2 1" \
+check_eq "место: разные каталоги аккаунта — один замок" "www/$U www/$U" "$(pick_fake www/a www/) $(pick_fake www/a/b www/)"
+check_eq "место: обрыв связи не уводит ниже, каждая из 3 попыток в логе" "code 2 3" \
   "$(pick_fake www/site www/ 'cd: Fatal error: max-retries exceeded') $(grep -c 'Fatal error' "$T/pick.log")"
+check_eq "место: связь вернулась на второй попытке — замок там же" "$U" \
+  "$(pick_fake www/site "" 'mkdir: Fatal error: max-retries exceeded' 1)"
+check_eq "место: неверный пароль не повторяется" "code 2 1" \
+  "$(pick_fake www/site "" 'cd: Login failed: 530 Login incorrect.') $(wc -l < "$T/pick.calls" | tr -d ' ')"
 check_eq "место: пустой ответ (таймаут) не уводит ниже" "code 2" \
   "$(pick_fake www/site www/ ' ')"
 

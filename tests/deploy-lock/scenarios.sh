@@ -35,6 +35,7 @@ done
 
 LK_POLL=0.2
 LK_WAIT=60
+LK_FTP_PAUSE=1
 LK_LOG_EVERY=100000
 
 as_ssh() { LK_TRANSPORT=ssh; LK_SSH="$W/ssh-$1"; LK_SSH_TARGET="$1@sshd"; }
@@ -181,7 +182,7 @@ got="$( as_ftp; LK_REPO=org/app LK_WORKFLOW=w LK_ENVIRONMENT=main LK_SOURCE=bran
 check_eq "ftp: delta считает от выложенного коммита и сдвигает его" "X Y" "$got"
 
 started=$(date +%s)
-( LK_TRANSPORT=ftp LK_BASE=x LK_FTP_HOST=nohost.invalid LK_FTP_USER=u LK_TOKEN=X LK_WAIT=5 LK_FTP_OP_TIMEOUT=10; lk_acquire ) 2>/dev/null
+( LK_TRANSPORT=ftp LK_BASE=x LK_FTP_HOST=nohost.invalid LK_FTP_USER=u LK_TOKEN=X LK_WAIT=5 LK_FTP_BASE_TIMEOUT=5; lk_acquire ) 2>/dev/null
 check_eq "ftp: недоступный сервер — код 2" 2 "$?"
 took=$(( $(date +%s) - started ))
 if [ "$took" -le 30 ]; then pass "ftp: недоступный сервер не вешает очередь ($took с)"; else fail "ftp: недоступный сервер не вешает очередь" "$took с"; fi
@@ -194,13 +195,14 @@ pick() {
     printf '%s' "$LK_BASE"
     [ -z "${4:-}" ] || { lk_acquire && printf ' %s' "$(tok_of)"; lk_release; } )
 }
-U="$(lk_path_uuid www/site)"
+U="$(lk_ftp_uuid ftpu)"; RO="$(lk_ftp_uuid rootro)"
 check_eq "место: корень доступен на запись — замок в корне" "0 $U pftpu" "$(r="$(pick ftpu www/site "" lock 2>/dev/null)"; echo "$? $r")"
-check_eq "место: корень только на чтение — первый доступный каталог ниже" "0 www/$U prootro" \
+check_eq "место: корень только на чтение — первый доступный каталог ниже" "0 www/$RO prootro" \
   "$(r="$(pick rootro www/site "" lock 2>"$W/ro.log")"; echo "$? $r")"
-if grep -q "refused '$U'.*550" "$W/ro.log"; then pass "место: в логе ответ сервера об отказе"; else fail "место: в логе ответ сервера об отказе" "$(cat "$W/ro.log")"; fi
-check_eq "место: повторный запуск выбирает то же" "0 www/$U" "$(r="$(pick rootro www/site 2>/dev/null)"; echo "$? $r")"
-check_eq "место: абсолютный DEPLOY_PATH" "0 /www/$U" "$(r="$(pick rootro /www/site/ 2>/dev/null)"; echo "$? $r")"
+if grep -q "refused '$RO'.*550" "$W/ro.log"; then pass "место: в логе ответ сервера об отказе"; else fail "место: в логе ответ сервера об отказе" "$(cat "$W/ro.log")"; fi
+check_eq "место: повторный запуск выбирает то же" "0 www/$RO" "$(r="$(pick rootro www/site 2>/dev/null)"; echo "$? $r")"
+check_eq "место: другой каталог того же аккаунта — тот же замок" "0 www/$RO" "$(r="$(pick rootro www/other 2>/dev/null)"; echo "$? $r")"
+check_eq "место: абсолютный DEPLOY_PATH" "0 /www/$RO" "$(r="$(pick rootro /www/site/ 2>/dev/null)"; echo "$? $r")"
 ( pick allro www/site ) >/dev/null 2>"$W/allro.log"
 check_eq "место: записи нет нигде — код 2" 2 "$?"
 if grep -q "::error::.*in every directory.*550" "$W/allro.log"; then pass "место: ошибка с ответом сервера"; else fail "место: ошибка с ответом сервера" "$(cat "$W/allro.log")"; fi
@@ -343,7 +345,7 @@ echo ref > "$M/src/.git/HEAD"
 echo stale > "$M/old/stale.txt"
 printf 'rm -r -f mir\nmkdir -p mir\nput -O mir %s\n' "$M/old/stale.txt" | ftp_utf8 >/dev/null 2>&1
 
-MU="$(lk_path_uuid mir)"
+MU="$(lk_ftp_uuid ftpu)"
 ( as_ftp; LK_BASE="mir/$MU" LK_TOKEN=MIR; lk_acquire ) 2>/dev/null
 
 ftp_step "$M" DEPLOY_PATH=mir DEPLOY_MIRROR=full SCOPE=full DEPLOY_FTP_PARALLEL=3 LK_EXCLUDE="$MU"

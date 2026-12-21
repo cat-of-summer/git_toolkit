@@ -84,8 +84,8 @@ lk__ftp() {
   command -v timeout >/dev/null 2>&1 && guard=(timeout -k 5 "${LK_FTP_OP_TIMEOUT:-90}")
   {
     printf '%s\n' \
-      "set net:timeout 20" \
-      "set net:max-retries 2" \
+      "set net:timeout 30" \
+      "set net:max-retries ${LK_FTP_RETRIES:-2}" \
       "set net:reconnect-interval-base 3" \
       "set dns:fatal-timeout 15" \
       "set ftp:passive-mode true" \
@@ -103,10 +103,11 @@ lk__ftp_path() { printf '"%s"' "$(printf '%s/%s' "$(lk_base)" "$1" | sed 's/[\\"
 lk__ftp_make_base() {
   local rc=0 dir state
   dir="$(lk__ftp_path .)"; dir="${dir%/.\"}\""; state="$(lk__ftp_path state)"
-  LK_FTP_REPLY="$(printf 'mkdir -p %s\nchmod 777 %s\nchmod 777 %s\ncd %s\n' "$state" "$dir" "$state" "$state" | lk__ftp 2>&1)" || rc=$?
+  LK_FTP_REPLY="$(printf 'mkdir -p %s\nchmod 777 %s\nchmod 777 %s\ncd %s\n' "$state" "$dir" "$state" "$state" \
+    | LK_FTP_RETRIES=5 LK_FTP_OP_TIMEOUT="${LK_FTP_BASE_TIMEOUT:-120}" lk__ftp 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || return 0
   LK_FTP_REPLY="$(printf '%s\n' "$LK_FTP_REPLY" | tr -d '\r' | grep -v '^chmod: ' | tr '\n' ' ')"
-  [ -n "${LK_FTP_REPLY// /}" ] || LK_FTP_REPLY="no reply (exit $rc)"
+  [ -n "${LK_FTP_REPLY// /}" ] || LK_FTP_REPLY="no reply from the server (exit $rc)"
   case "$LK_FTP_REPLY" in
     *"Login failed"*|*"Fatal error"*) return 2 ;;
     *"cd: Access failed: 55"*) ;;
@@ -118,12 +119,27 @@ lk__ftp_make_base() {
   esac
 }
 
+# lk__ftp_make_base, repeated after a connection failure: a slow server may answer the next time.
+# A refusal and a wrong password are final at once.
+lk__ftp_ensure_base() {
+  local rc try=1 tries="${LK_FTP_TRIES:-3}"
+  while :; do
+    rc=0; lk__ftp_make_base || rc=$?
+    [ "$rc" -eq 2 ] || return "$rc"
+    case "$LK_FTP_REPLY" in *"Login failed"*) return 2 ;; esac
+    [ "$try" -lt "$tries" ] || return 2
+    lk_log "Deploy lock: no usable answer from the FTP server for '$(lk_base)' (attempt $try/$tries): $LK_FTP_REPLY"
+    try=$(( try + 1 ))
+    lk_sleep "${LK_FTP_PAUSE:-10}"
+  done
+}
+
 lk__norm_path() { printf '%s' "$1" | sed -E 's#/+#/#g; :a; s#(^|/)\./#\1#; ta; s#(^|/)\.$#\1#; s#^/##; s#/$##'; }
 
-# UUID v5 of the path (URL namespace): the same for every run that deploys into this DEPLOY_PATH.
-lk_path_uuid() {
+# UUID v5 of the FTP user (URL namespace): the same for every deploy under this account.
+lk_ftp_uuid() {
   local h
-  h="$(printf '\x6b\xa7\xb8\x11\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8%s' "$(lk__norm_path "$1")" | sha1sum)"
+  h="$(printf '\x6b\xa7\xb8\x11\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8%s' "$1" | sha1sum)"
   printf '%s-%s-5%s-%x%s-%s' "${h:0:8}" "${h:8:4}" "${h:13:3}" "$(( 0x${h:16:1} & 3 | 8 ))" "${h:17:3}" "${h:20:12}"
 }
 
@@ -133,12 +149,12 @@ lk_path_uuid() {
 lk_pick_ftp_base() {
   local path name dir rest rc
   path="$(lk__norm_path "${DEPLOY_PATH:?DEPLOY_PATH is not set}")"
-  name="$(lk_path_uuid "$path")"
+  name="$(lk_ftp_uuid "${LK_FTP_USER:?LK_FTP_USER is not set}")"
   dir=""; case "$DEPLOY_PATH" in /*) dir="/" ;; esac
   rest="$path"
   while :; do
     LK_BASE="$dir$name"
-    rc=0; lk__ftp_make_base || rc=$?
+    rc=0; lk__ftp_ensure_base || rc=$?
     if [ "$rc" -eq 0 ]; then return 0; fi
     if [ "$rc" -ne 1 ]; then
       echo "::error::Deploy lock: cannot create '$LK_BASE' over FTP: $LK_FTP_REPLY" >&2
@@ -167,7 +183,7 @@ lkt_ensure_base() {
     local) lk__fs_ensure_base "$(lk_base)" ;;
     ssh)   lk__ssh lk__fs_ensure_base ;;
     ftp)
-      if ! lk__ftp_make_base; then
+      if ! lk__ftp_ensure_base; then
         echo "::error::Deploy lock: cannot create '$(lk_base)/state' over FTP: $LK_FTP_REPLY" >&2
         return 2
       fi
