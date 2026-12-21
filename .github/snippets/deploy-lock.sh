@@ -19,7 +19,7 @@ lk_log()   { printf '%s\n' "$*" >&2; }
 
 lk_base() {
   if [ -n "$LK_BASE" ]; then printf '%s' "$LK_BASE"
-  elif [ "$LK_TRANSPORT" = "ftp" ]; then printf '.git_toolkit'
+  elif [ "$LK_TRANSPORT" = "ftp" ]; then echo "::error::Deploy lock: LK_BASE is not set for FTP." >&2; return 2
   else printf '/tmp/git_toolkit'
   fi
 }
@@ -89,23 +89,86 @@ lk__ftp() {
       "set net:reconnect-interval-base 3" \
       "set dns:fatal-timeout 15" \
       "set ftp:passive-mode true" \
-      "set ssl:verify-certificate no"
+      "set ssl:verify-certificate no" \
+      "set file:charset UTF-8"
     cat
     echo "quit"
   } | "${guard[@]}" lftp -u "${LK_FTP_USER:?LK_FTP_USER is not set},${LK_FTP_PASS:-}" -p "${LK_FTP_PORT:-21}" "${LK_FTP_HOST:?LK_FTP_HOST is not set}"
 }
 
-lk__ftp_path() { printf '"%s/%s"' "$(lk_base)" "$1"; }
+lk__ftp_path() { printf '"%s"' "$(printf '%s/%s' "$(lk_base)" "$1" | sed 's/[\\"]/\\&/g')"; }
+
+# Makes the base with its state directory. LK_FTP_REPLY gets what lftp said.
+# 0 - usable, 1 - the server refused it (55x reply), 2 - connection, login or another failure.
+lk__ftp_make_base() {
+  local rc=0 dir state
+  dir="$(lk__ftp_path .)"; dir="${dir%/.\"}\""; state="$(lk__ftp_path state)"
+  LK_FTP_REPLY="$(printf 'mkdir -p %s\nchmod 777 %s\nchmod 777 %s\ncd %s\n' "$state" "$dir" "$state" "$state" | lk__ftp 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  LK_FTP_REPLY="$(printf '%s\n' "$LK_FTP_REPLY" | tr -d '\r' | grep -v '^chmod: ' | tr '\n' ' ')"
+  [ -n "${LK_FTP_REPLY// /}" ] || LK_FTP_REPLY="no reply (exit $rc)"
+  case "$LK_FTP_REPLY" in
+    *"Login failed"*|*"Fatal error"*) return 2 ;;
+    *"cd: Access failed: 55"*) ;;
+    *) return 2 ;;
+  esac
+  case "$LK_FTP_REPLY" in
+    *"mkdir: Access failed: 55"*) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+lk__norm_path() { printf '%s' "$1" | sed -E 's#/+#/#g; :a; s#(^|/)\./#\1#; ta; s#(^|/)\.$#\1#; s#^/##; s#/$##'; }
+
+# UUID v5 of the path (URL namespace): the same for every run that deploys into this DEPLOY_PATH.
+lk_path_uuid() {
+  local h
+  h="$(printf '\x6b\xa7\xb8\x11\x9d\xad\x11\xd1\x80\xb4\x00\xc0\x4f\xd4\x30\xc8%s' "$(lk__norm_path "$1")" | sha1sum)"
+  printf '%s-%s-5%s-%x%s-%s' "${h:0:8}" "${h:8:4}" "${h:13:3}" "$(( 0x${h:16:1} & 3 | 8 ))" "${h:17:3}" "${h:20:12}"
+}
+
+# Sets LK_BASE for FTP: the topmost directory from the account root down to DEPLOY_PATH where the
+# server lets us make one. Moves on only when the server refuses: after a network failure two
+# deploys would end up with locks in different places.
+lk_pick_ftp_base() {
+  local path name dir rest rc
+  path="$(lk__norm_path "${DEPLOY_PATH:?DEPLOY_PATH is not set}")"
+  name="$(lk_path_uuid "$path")"
+  dir=""; case "$DEPLOY_PATH" in /*) dir="/" ;; esac
+  rest="$path"
+  while :; do
+    LK_BASE="$dir$name"
+    rc=0; lk__ftp_make_base || rc=$?
+    if [ "$rc" -eq 0 ]; then return 0; fi
+    if [ "$rc" -ne 1 ]; then
+      echo "::error::Deploy lock: cannot create '$LK_BASE' over FTP: $LK_FTP_REPLY" >&2
+      return 2
+    fi
+    lk_log "Deploy lock: the server refused '$LK_BASE': $LK_FTP_REPLY"
+    if [ -z "$rest" ]; then
+      echo "::error::Deploy lock: the server refused to create '$name' in every directory from the FTP root to DEPLOY_PATH='$DEPLOY_PATH'. Last reply: $LK_FTP_REPLY" >&2
+      return 2
+    fi
+    dir="$dir${rest%%/*}/"
+    case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+  done
+}
+
+# Path of the base relative to DEPLOY_PATH, empty when it lies outside.
+lk_base_in_deploy_path() {
+  local base root
+  base="$(lk__norm_path "$(lk_base)")"; root="$(lk__norm_path "${DEPLOY_PATH:-}")"
+  if [ -z "$root" ]; then printf '%s' "$base"; return 0; fi
+  case "$base" in "$root"/*) printf '%s' "${base#"$root"/}" ;; esac
+}
 
 lkt_ensure_base() {
   case "$LK_TRANSPORT" in
     local) lk__fs_ensure_base "$(lk_base)" ;;
     ssh)   lk__ssh lk__fs_ensure_base ;;
     ftp)
-      printf 'mkdir -p %s\n' "$(lk__ftp_path state)" | lk__ftp >/dev/null 2>&1 || true
-      printf 'chmod 777 "%s"\nchmod 777 %s\n' "$(lk_base)" "$(lk__ftp_path state)" | lk__ftp >/dev/null 2>&1 || true
-      if ! printf 'cd %s\n' "$(lk__ftp_path state)" | lk__ftp >/dev/null 2>&1; then
-        echo "::error::Deploy lock: cannot create '$(lk_base)/state' over FTP." >&2
+      if ! lk__ftp_make_base; then
+        echo "::error::Deploy lock: cannot create '$(lk_base)/state' over FTP: $LK_FTP_REPLY" >&2
         return 2
       fi
       ;;

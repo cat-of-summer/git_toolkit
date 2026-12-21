@@ -38,15 +38,15 @@ LK_WAIT=60
 LK_LOG_EVERY=100000
 
 as_ssh() { LK_TRANSPORT=ssh; LK_SSH="$W/ssh-$1"; LK_SSH_TARGET="$1@sshd"; }
-as_ftp() { LK_TRANSPORT=ftp; LK_FTP_HOST=ftp; LK_FTP_PORT=2121; LK_FTP_USER=ftpu; LK_FTP_PASS=ftppw; }
+FTP_BASE=lock-it
+as_ftp() { LK_TRANSPORT=ftp; LK_BASE="$FTP_BASE"; LK_FTP_HOST=ftp; LK_FTP_PORT=2121; LK_FTP_USER=ftpu; LK_FTP_PASS=ftppw; }
 
 remote() { "$W/ssh-dep1" dep1@sshd "$@"; }
 ftp_ls() { printf 'cls -a -1 %s\n' "$1" | timeout 30 lftp -p 2121 -u ftpu,ftppw ftp 2>/dev/null; }
 tok_of() { lk_field token "$(lkt_read deploy.lock/owner 2>/dev/null)" || true; }
 
 remote "rm -rf /tmp/git_toolkit" 2>/dev/null
-printf 'rm -r -f .git_toolkit
-' | lftp -p 2121 -u ftpu,ftppw ftp >/dev/null 2>&1
+printf 'rm -r -f %s\n' "$FTP_BASE" | lftp -p 2121 -u ftpu,ftppw ftp >/dev/null 2>&1
 
 wait_for() {
   local pid="$1" n=$(( $2 * 10 ))
@@ -144,7 +144,7 @@ rm -f "$W"/q*.log
 ( as_ftp; LK_TOKEN=D2 LK_STALE=3 LK_POLL=0.5; lk_acquire ) 2>"$W/d2.log"
 check_eq "ftp: брошенный замок снимается через RNFR/RNTO" "0 D2" "$? $( as_ftp; tok_of)"
 ( as_ftp; LK_TOKEN=D2; lk_release ) 2>/dev/null
-check_eq "ftp: мусора после снятия нет" "" "$(ftp_ls .git_toolkit | grep '^deploy.lock')"
+check_eq "ftp: мусора после снятия нет" "" "$(ftp_ls "$FTP_BASE" | grep '^deploy.lock')"
 
 ( as_ftp; LK_TOKEN=Z1 LK_REPO=org/hung; lk_acquire ) 2>/dev/null
 ( as_ftp; LK_TOKEN=Z1 LK_BEAT=1; lk_heartbeat ) 2>"$W/z1.log" &
@@ -181,10 +181,36 @@ got="$( as_ftp; LK_REPO=org/app LK_WORKFLOW=w LK_ENVIRONMENT=main LK_SOURCE=bran
 check_eq "ftp: delta считает от выложенного коммита и сдвигает его" "X Y" "$got"
 
 started=$(date +%s)
-( LK_TRANSPORT=ftp LK_FTP_HOST=nohost.invalid LK_FTP_USER=u LK_TOKEN=X LK_WAIT=5 LK_FTP_OP_TIMEOUT=10; lk_acquire ) 2>/dev/null
+( LK_TRANSPORT=ftp LK_BASE=x LK_FTP_HOST=nohost.invalid LK_FTP_USER=u LK_TOKEN=X LK_WAIT=5 LK_FTP_OP_TIMEOUT=10; lk_acquire ) 2>/dev/null
 check_eq "ftp: недоступный сервер — код 2" 2 "$?"
 took=$(( $(date +%s) - started ))
 if [ "$took" -le 30 ]; then pass "ftp: недоступный сервер не вешает очередь ($took с)"; else fail "ftp: недоступный сервер не вешает очередь" "$took с"; fi
+
+echo "-- ftp: место замка --"
+
+pick() {
+  ( as_ftp; LK_BASE=""; LK_FTP_USER="$1"; DEPLOY_PATH="$2"; LK_FTP_PASS="${3:-ftppw}"; LK_TOKEN="p$1" LK_WAIT=5
+    lk_pick_ftp_base || exit $?
+    printf '%s' "$LK_BASE"
+    [ -z "${4:-}" ] || { lk_acquire && printf ' %s' "$(tok_of)"; lk_release; } )
+}
+U="$(lk_path_uuid www/site)"
+check_eq "место: корень доступен на запись — замок в корне" "0 $U pftpu" "$(r="$(pick ftpu www/site "" lock 2>/dev/null)"; echo "$? $r")"
+check_eq "место: корень только на чтение — первый доступный каталог ниже" "0 www/$U prootro" \
+  "$(r="$(pick rootro www/site "" lock 2>"$W/ro.log")"; echo "$? $r")"
+if grep -q "refused '$U'.*550" "$W/ro.log"; then pass "место: в логе ответ сервера об отказе"; else fail "место: в логе ответ сервера об отказе" "$(cat "$W/ro.log")"; fi
+check_eq "место: повторный запуск выбирает то же" "0 www/$U" "$(r="$(pick rootro www/site 2>/dev/null)"; echo "$? $r")"
+check_eq "место: абсолютный DEPLOY_PATH" "0 /www/$U" "$(r="$(pick rootro /www/site/ 2>/dev/null)"; echo "$? $r")"
+( pick allro www/site ) >/dev/null 2>"$W/allro.log"
+check_eq "место: записи нет нигде — код 2" 2 "$?"
+if grep -q "::error::.*in every directory.*550" "$W/allro.log"; then pass "место: ошибка с ответом сервера"; else fail "место: ошибка с ответом сервера" "$(cat "$W/allro.log")"; fi
+( pick ftpu www/site wrong ) >/dev/null 2>"$W/badpw.log"
+check_eq "место: неверный пароль — код 2" 2 "$?"
+if grep -q "::error::.*Login failed" "$W/badpw.log" && ! grep -q "refused" "$W/badpw.log"; then
+  pass "место: неверный пароль назван и не уводит в каталог ниже"
+else
+  fail "место: неверный пароль назван и не уводит в каталог ниже" "$(cat "$W/badpw.log")"
+fi
 
 echo "-- ssh + ftp, общий каталог --"
 
@@ -317,14 +343,18 @@ echo ref > "$M/src/.git/HEAD"
 echo stale > "$M/old/stale.txt"
 printf 'rm -r -f mir\nmkdir -p mir\nput -O mir %s\n' "$M/old/stale.txt" | ftp_utf8 >/dev/null 2>&1
 
-ftp_step "$M" DEPLOY_PATH=mir DEPLOY_MIRROR=full SCOPE=full DEPLOY_FTP_PARALLEL=3
+MU="$(lk_path_uuid mir)"
+( as_ftp; LK_BASE="mir/$MU" LK_TOKEN=MIR; lk_acquire ) 2>/dev/null
+
+ftp_step "$M" DEPLOY_PATH=mir DEPLOY_MIRROR=full SCOPE=full DEPLOY_FTP_PARALLEL=3 LK_EXCLUDE="$MU"
 check_eq "mirror: шаг проходит" 0 "$?"
 if grep -q "mirror attempt 1/3 over 3 connection(s)" "$M/out.log" && ! grep -q "Falling back" "$M/out.log"; then
   pass "mirror: идёт в DEPLOY_FTP_PARALLEL соединений без отката"
 else
   fail "mirror: идёт в DEPLOY_FTP_PARALLEL соединений без отката" "$(tail -20 "$M/out.log")"
 fi
-printf 'mirror mir %s\n' "$M/back" | ftp_utf8 >/dev/null 2>&1
+check_eq "mirror: --delete не трогает замок внутри DEPLOY_PATH" MIR "$( as_ftp; LK_BASE="mir/$MU"; tok_of)"
+printf 'rm -r -f mir/%s\nmirror mir %s\n' "$MU" "$M/back" | ftp_utf8 >/dev/null 2>&1
 cp -a "$M/src" "$M/expected"; rm -rf "$M/expected/.git"
 if diff -r "$M/expected" "$M/back" > "$M/diff" 2>&1; then
   pass "mirror: на сервере ровно дерево без .git, лишнее удалено"

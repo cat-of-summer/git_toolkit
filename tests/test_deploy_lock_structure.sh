@@ -86,7 +86,7 @@ else
 fi
 
 acq="$(extract_step "$WF" deploy-lock)"
-for want in 'lk_acquire_all' 'lk_release_all' 'LK_SHARED_BASE=' 'lk_check_state' 'lk_heartbeat' 'lk_source_from_ref' \
+for want in 'lk_acquire_all' 'lk_pick_ftp_base' 'LK_EXCLUDE=' 'lk_release_all' 'LK_SHARED_BASE=' 'lk_check_state' 'lk_heartbeat' 'lk_source_from_ref' \
             'DEPLOY_SUPERSEDED=' 'DEPLOY_BASE=' 'DEPLOY_EXTRA=' 'DEPLOY_FALLBACK=' 'LK_HB_PID=' \
             '# >>> .github/snippets/deploy-lock.sh'; do
   if has_f "$acq" "$want"; then pass "Acquire содержит $want"; else fail "Acquire содержит $want"; fi

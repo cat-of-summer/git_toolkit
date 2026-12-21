@@ -455,6 +455,42 @@ check_eq "пересозданная база снова 0777" 777 "$(stat -c %a
 check_eq "база не создаётся — код 2" 2 "$?"
 if has "$T/nobase.log" "cannot create"; then pass "ошибка о базе понятная"; else fail "ошибка о базе понятная" "$(cat "$T/nobase.log")"; fi
 
+# --- место замка по FTP: имя из DEPLOY_PATH и спуск только при отказе сервера ----------------------
+U="4c748150-af08-5847-827b-a0f87c5a0f95"
+check_eq "uuid: v5 от DEPLOY_PATH (uuidgen --sha1 --namespace @url)" "$U" "$(lk_path_uuid www/site)"
+for v in /www/site www/site/ ./www//site www/./site; do
+  check_eq "uuid: '$v' — то же имя" "$U" "$(lk_path_uuid "$v")"
+done
+if [ "$(lk_path_uuid www/other)" != "$U" ]; then pass "uuid: другой путь — другое имя"; else fail "uuid: другой путь — другое имя"; fi
+
+in_dp() { ( LK_BASE="$1" DEPLOY_PATH="$2"; lk_base_in_deploy_path ); }
+check_eq "замок внутри DEPLOY_PATH" "x" "$(in_dp www/site/x /www/site/)"
+check_eq "замок в корне, DEPLOY_PATH — корень" "x" "$(in_dp /x /)"
+check_eq "замок выше DEPLOY_PATH" "" "$(in_dp www/x www/site)"
+check_eq "сосед с общим префиксом — не внутри" "" "$(in_dp www/site2/x www/site)"
+
+# Вместо сервера: $OKDIR — единственный каталог с записью, $SAY — ответ вместо отказа.
+pick_fake() {
+  ( LK_TRANSPORT=ftp LK_BASE="" DEPLOY_PATH="$1" OKDIR="$2" SAY="${3:-}"
+    lk__ftp() {
+      cat >/dev/null
+      [ -z "$SAY" ] || { echo "$SAY"; return 1; }
+      [ "${LK_BASE%"$(lk_path_uuid "$DEPLOY_PATH")"}" != "$OKDIR" ] || return 0
+      printf 'mkdir: Access failed: 550 Denied\nchmod: Access failed: 550 No\ncd: Access failed: 550 No such\n'
+      return 1
+    }
+    lk_pick_ftp_base 2>"$T/pick.log" || { printf 'code %s' "$?"; exit 0; }
+    printf '%s' "$LK_BASE" )
+}
+check_eq "место: корень аккаунта" "$U" "$(pick_fake www/site "")"
+check_eq "место: на уровень ниже" "www/$U" "$(pick_fake www/site www/)"
+check_eq "место: сам DEPLOY_PATH" "/www/site/$U" "$(pick_fake /www/site /www/site/)"
+check_eq "место: нигде нельзя — код 2" "code 2" "$(pick_fake www/site nowhere)"
+check_eq "место: обрыв связи не уводит ниже" "code 2 1" \
+  "$(pick_fake www/site www/ 'cd: Fatal error: max-retries exceeded') $(grep -c 'Fatal error' "$T/pick.log")"
+check_eq "место: пустой ответ (таймаут) не уводит ниже" "code 2" \
+  "$(pick_fake www/site www/ ' ')"
+
 ( LK_BASE="$T/tr" LK_TRANSPORT=bogus; lk_acquire ) 2>"$T/tr.log"
 check_eq "неизвестный транспорт — код 2" 2 "$?"
 
