@@ -7,6 +7,7 @@
 - [collect-ctx.sh](collect-ctx.sh.md)
 - [dep-cache-resolve.sh](dep-cache-resolve.sh.md)
 - [deploy-lock.sh](deploy-lock.sh.md)
+- [ftp-session.sh](ftp-session.sh.md)
 - [mise-download.sh](mise-download.sh.md)
 - [mise-use.sh](mise-use.sh.md)
 - [resolve-env.sh](resolve-env.sh.md)
