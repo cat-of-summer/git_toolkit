@@ -1960,6 +1960,106 @@ jobs:
 
           LK_LIB="$RUNNER_TEMP/deploy_lock.sh"
           cat > "$LK_LIB" <<'LK_SNIPPET'
+          # >>> .github/snippets/ftp-session.sh
+          # FTP over long-lived lftp processes. Some servers leave part of the new connections unanswered, so
+          # a step connects once and sends its commands into that session; a lost one is started again.
+          # Inputs: FTP_HOST, FTP_PORT, FTP_USER, FTP_PASS.
+          ftp_settings() {
+            printf '%s\n' \
+              "set net:timeout 30" \
+              "set net:max-retries 5" \
+              "set net:reconnect-interval-base 3" \
+              "set net:reconnect-interval-multiplier 1" \
+              "set dns:fatal-timeout 15" \
+              "set ftp:passive-mode true" \
+              "set ssl:verify-certificate no" \
+              "set file:charset UTF-8" \
+              "set xfer:clobber true" \
+              "set cache:enable false" \
+              "set cmd:verify-path-cached true" \
+              "set cmd:fail-exit false"
+          }
+
+          # An argument in lftp double quotes.
+          ftp_quote() { local s="${1//\\/\\\\}"; printf '"%s"' "${s//\"/\\\"}"; }
+
+          ftp_start() {
+            local s="$1" fd
+            rm -rf "${s:?}"; mkdir -p "$s"; mkfifo "$s/in"
+            exec {fd}<>"$s/in"
+            lftp -u "${FTP_USER:?FTP_USER is not set},${FTP_PASS:-}" -p "${FTP_PORT:-21}" "${FTP_HOST:?FTP_HOST is not set}" \
+              <&"$fd" >>"$s/out" 2>>"$s/err" &
+            echo "$!" > "$s/pid"
+            disown
+            ftp_settings >&"$fd"
+            exec {fd}>&-
+          }
+
+          # Runs the commands from stdin in the session directory $1 for at most $2 seconds (0 - no limit).
+          # Returns the status of the last command, 124 when the session gave no answer and was dropped.
+          ftp_run() {
+            local s="$1" limit="$2" id pid rc="" end cmds
+            cmds="$(grep -v '^$' || true)"
+            pid="$(cat "$s/pid" 2>/dev/null || true)"
+            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then ftp_start "$s"; pid="$(cat "$s/pid")"; fi
+            id="GT_END_$RANDOM$RANDOM"
+            : > "$s/out"; : > "$s/err"
+            printf '%s && echo %s 0 || echo %s 1\n' "$cmds" "$id" "$id" > "$s/cmds"
+            printf 'source "%s"\n' "$s/cmds" 1<>"$s/in"
+            end=$(( SECONDS + limit ))
+            while :; do
+              rc="$(tail -c 100 "$s/out" | sed -n "s/.*$id \([01]\)\$/\1/p")"
+              [ -z "$rc" ] || break
+              if ! kill -0 "$pid" 2>/dev/null; then
+                echo "Fatal error: lftp ended before the commands did" >> "$s/err"; rc=124; break
+              fi
+              if [ "$limit" -gt 0 ] && [ "$SECONDS" -ge "$end" ]; then
+                echo "Fatal error: no answer from the server in ${limit}s" >> "$s/err"; rc=124; break
+              fi
+              sleep 0.1
+            done
+            sed -e "/^$id [01]\$/d" -e "s/$id [01]\$//" "$s/out"
+            cat "$s/err" >&2
+            [ "$rc" != 124 ] || ftp_close "$s"
+            return "$rc"
+          }
+
+          ftp_close() {
+            local s="$1" pid
+            pid="$(cat "$s/pid" 2>/dev/null || true)"
+            [ -z "$pid" ] || kill -9 "$pid" 2>/dev/null || true
+            rm -rf "${s:?}"
+          }
+
+          # Handles every line of the list $3 over $2 sessions kept in the directory $1. The rest of the
+          # arguments is a command that turns a file with lines into lftp commands ending in
+          # '&& echo GT_OK <line>'. Lines without that marker go to $4; lftp output is in $1/out and $1/err.
+          ftp_each() {
+            local dir="$1" jobs="$2" list="$3" left="$4" c pid i=0 pids=()
+            shift 4
+            mkdir -p "$dir"; rm -f "$dir"/chunk_*
+            : > "$dir/out"; : > "$dir/err"; : > "$left"
+            [ -s "$list" ] || return 0
+            split -n "r/$jobs" "$list" "$dir/chunk_"
+            for c in "$dir"/chunk_??; do
+              [ -s "$c" ] || continue
+              i=$(( i + 1 ))
+              { "$@" "$c"; echo "echo GT_DONE"; } > "$c.cmds"
+              ftp_run "$dir/s$i" 0 < "$c.cmds" > "$c.out" 2> "$c.err" &
+              pids+=("$!")
+            done
+            for pid in "${pids[@]}"; do wait "$pid" || true; done
+            cat "$dir"/chunk_*.out > "$dir/out"
+            cat "$dir"/chunk_*.err > "$dir/err"
+            sed -n 's/^GT_OK //p' "$dir/out" | LC_ALL=C sort -u > "$dir/ok"
+            LC_ALL=C comm -23 <(LC_ALL=C sort -u "$list") "$dir/ok" > "$left"
+          }
+
+          ftp_close_all() {
+            local s
+            for s in "$1"/s[0-9]*; do [ ! -d "$s" ] || ftp_close "$s"; done
+          }
+          # <<< .github/snippets/ftp-session.sh
           # >>> .github/snippets/deploy-lock.sh
           LK_BASE="${LK_BASE:-}"
           LK_TRANSPORT="${LK_TRANSPORT:-local}"
@@ -2042,21 +2142,46 @@ jobs:
             return "$rc"
           }
 
+          # FTP goes through ftp-session.sh. lk_ftp_open keeps one session for the shell; without it every
+          # operation connects anew.
+          lk_ftp_open() {
+            if [ "$LK_TRANSPORT" = ftp ] && [ -z "${LK_FTP_SESSION:-}" ]; then LK_FTP_SESSION="$(mktemp -d)"; fi
+          }
+
+          lk_ftp_close() {
+            if [ -n "${LK_FTP_SESSION:-}" ]; then ftp_close "$LK_FTP_SESSION"; LK_FTP_SESSION=""; fi
+          }
+
           lk__ftp() {
-            local guard=()
-            command -v timeout >/dev/null 2>&1 && guard=(timeout -k 5 "${LK_FTP_OP_TIMEOUT:-90}")
-            {
-              printf '%s\n' \
-                "set net:timeout 30" \
-                "set net:max-retries ${LK_FTP_RETRIES:-2}" \
-                "set net:reconnect-interval-base 3" \
-                "set dns:fatal-timeout 15" \
-                "set ftp:passive-mode true" \
-                "set ssl:verify-certificate no" \
-                "set file:charset UTF-8"
-              cat
-              echo "quit"
-            } | "${guard[@]}" lftp -u "${LK_FTP_USER:?LK_FTP_USER is not set},${LK_FTP_PASS:-}" -p "${LK_FTP_PORT:-21}" "${LK_FTP_HOST:?LK_FTP_HOST is not set}"
+            local s="${LK_FTP_SESSION:-}" rc=0
+            # shellcheck disable=SC2034  # read by ftp_run
+            local FTP_HOST="${LK_FTP_HOST:-}" FTP_PORT="${LK_FTP_PORT:-21}" FTP_USER="${LK_FTP_USER:-}" FTP_PASS="${LK_FTP_PASS:-}"
+            [ -n "$s" ] || s="$(mktemp -d)"
+            ftp_run "$s" "${LK_FTP_OP_TIMEOUT:-90}" || rc=$?
+            [ -n "${LK_FTP_SESSION:-}" ] || ftp_close "$s"
+            return "$rc"
+          }
+
+          # lk__ftp for the commands on stdin, up to $1 times while the connection gets lost: more than once
+          # only for what is safe to repeat. $2: "all" logs every failure, "lost" - only a lost connection.
+          lk__ftp_do() {
+            local tries="$1" say="$2" cmds out="" err lost try=1 rc
+            cmds="$(cat)"; err="$(mktemp)"
+            [ "${LK_FTP_TRIES:-3}" -ge "$tries" ] || tries="$LK_FTP_TRIES"
+            while :; do
+              rc=0; out="$(printf '%s\n' "$cmds" | lk__ftp 2>"$err")" || rc=$?
+              [ "$rc" -ne 0 ] || break
+              lost=false; if grep -q 'Fatal error' "$err"; then lost=true; fi
+              if [ "$lost" = true ] || [ "$say" = all ]; then
+                lk_log "Deploy lock: FTP '${cmds%%$'\n'*}' failed (attempt $try/$tries): $(tr -d '\r' < "$err" | tr '\n' ' ')"
+              fi
+              if [ "$lost" != true ] || [ "$try" -ge "$tries" ]; then break; fi
+              try=$(( try + 1 ))
+              lk_sleep "${LK_FTP_PAUSE:-5}"
+            done
+            rm -f "$err"
+            printf '%s\n' "$out"
+            return "$rc"
           }
 
           lk__ftp_path() { printf '"%s"' "$(printf '%s/%s' "$(lk_base)" "$1" | sed 's/[\\"]/\\&/g')"; }
@@ -2066,8 +2191,8 @@ jobs:
           lk__ftp_make_base() {
             local rc=0 dir state
             dir="$(lk__ftp_path .)"; dir="${dir%/.\"}\""; state="$(lk__ftp_path state)"
-            LK_FTP_REPLY="$(printf 'mkdir -p %s\nchmod 777 %s\nchmod 777 %s\ncd %s\n' "$state" "$dir" "$state" "$state" \
-              | LK_FTP_RETRIES=5 LK_FTP_OP_TIMEOUT="${LK_FTP_BASE_TIMEOUT:-120}" lk__ftp 2>&1)" || rc=$?
+            LK_FTP_REPLY="$(printf 'mkdir -p %s\nchmod 777 %s\nchmod 777 %s\ncd %s && cd ~\n' "$state" "$dir" "$state" "$state" \
+              | LK_FTP_OP_TIMEOUT="${LK_FTP_BASE_TIMEOUT:-120}" lk__ftp 2>&1)" || rc=$?
             [ "$rc" -ne 0 ] || return 0
             LK_FTP_REPLY="$(printf '%s\n' "$LK_FTP_REPLY" | tr -d '\r' | grep -v '^chmod: ' | tr '\n' ' ')"
             [ -n "${LK_FTP_REPLY// /}" ] || LK_FTP_REPLY="no reply from the server (exit $rc)"
@@ -2093,7 +2218,7 @@ jobs:
               [ "$try" -lt "$tries" ] || return 2
               lk_log "Deploy lock: no usable answer from the FTP server for '$(lk_base)' (attempt $try/$tries): $LK_FTP_REPLY"
               try=$(( try + 1 ))
-              lk_sleep "${LK_FTP_PAUSE:-10}"
+              lk_sleep "${LK_FTP_PAUSE:-5}"
             done
           }
 
@@ -2160,11 +2285,11 @@ jobs:
               local) lk__fs_mkdir "$(lk_base)" "$1" ;;
               ssh)   lk__ssh lk__fs_mkdir "$1" ;;
               ftp)
-                if printf 'mkdir %s\n' "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1; then
+                if printf 'mkdir %s\n' "$(lk__ftp_path "$1")" | lk__ftp_do 1 lost >/dev/null; then
                   printf 'chmod 777 %s\n' "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1 || true
                   return 0
                 fi
-                if printf 'cd %s\n' "$(lk__ftp_path state)" | lk__ftp >/dev/null 2>&1; then return 1; fi
+                if printf 'cd %s && cd ~\n' "$(lk__ftp_path state)" | lk__ftp_do 3 lost >/dev/null; then return 1; fi
                 return 2
                 ;;
             esac
@@ -2174,7 +2299,7 @@ jobs:
             case "$LK_TRANSPORT" in
               local) lk__fs_read "$(lk_base)" "$1" ;;
               ssh)   lk__ssh lk__fs_read "$1" ;;
-              ftp)   printf 'cat %s\n' "$(lk__ftp_path "$1")" | lk__ftp 2>/dev/null ;;
+              ftp)   printf 'cat %s\n' "$(lk__ftp_path "$1")" | lk__ftp_do 3 lost ;;
             esac
           }
 
@@ -2187,7 +2312,7 @@ jobs:
               ftp)
                 tmp="$(mktemp)"
                 printf '%s' "$LK__DATA" > "$tmp"
-                printf 'put %s -o %s\n' "$tmp" "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1 || rc=$?
+                printf 'put %s -o %s\n' "$tmp" "$(lk__ftp_path "$1")" | lk__ftp_do 3 all >/dev/null || rc=$?
                 rm -f "$tmp"
                 return "$rc"
                 ;;
@@ -2198,7 +2323,7 @@ jobs:
             case "$LK_TRANSPORT" in
               local) lk__fs_rename "$(lk_base)" "$1" "$2" ;;
               ssh)   lk__ssh lk__fs_rename "$1" "$2" ;;
-              ftp)   printf 'mv %s %s\n' "$(lk__ftp_path "$1")" "$(lk__ftp_path "$2")" | lk__ftp >/dev/null 2>&1 ;;
+              ftp)   printf 'mv %s %s\n' "$(lk__ftp_path "$1")" "$(lk__ftp_path "$2")" | lk__ftp_do 1 all >/dev/null ;;
             esac
           }
 
@@ -2210,8 +2335,8 @@ jobs:
                 {
                   [ -n "${2:-}" ] && printf 'rm -f %s\n' "$(lk__ftp_path "$1/beat.$2")"
                   printf 'rm -f %s\nrmdir %s\n' "$(lk__ftp_path "$1/owner")" "$(lk__ftp_path "$1")"
-                } | lk__ftp >/dev/null 2>&1 && return 0
-                printf 'rm -r -f %s\n' "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1
+                } | lk__ftp_do 1 lost >/dev/null && return 0
+                printf 'rm -r -f %s\n' "$(lk__ftp_path "$1")" | lk__ftp_do 3 all >/dev/null
                 ;;
             esac
           }
@@ -2359,6 +2484,11 @@ jobs:
 
           lk_heartbeat() {
             local seq=0 fails=0 start rc
+            # Its own session: the one of the parent shell is busy with other commands. A lost beat is worth
+            # less than the next one on time, so no long waits and no repeats here.
+            LK_FTP_SESSION=""
+            local LK_FTP_OP_TIMEOUT=25 LK_FTP_TRIES=1
+            if [ "$LK_TRANSPORT" = ftp ]; then lk_ftp_open; trap lk_ftp_close EXIT; fi
             start="$(lk_now)"
             while :; do
               lk_sleep "$LK_BEAT"
@@ -2570,6 +2700,9 @@ jobs:
           chmod 600 "$LK_LIB"
           # shellcheck source=/dev/null
           . "$LK_LIB"
+
+          trap lk_ftp_close EXIT
+          lk_ftp_open
 
           LK_SSH="${GT_SSH:-}"
           LK_BASE=""
@@ -2793,22 +2926,119 @@ jobs:
           rm -rf "$W"; mkdir -p "$W"
           : > "$FAILED_FILE"
 
-          # An argument in lftp double quotes.
-          lq() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"; }
+          # >>> .github/snippets/ftp-session.sh
+          # FTP over long-lived lftp processes. Some servers leave part of the new connections unanswered, so
+          # a step connects once and sends its commands into that session; a lost one is started again.
+          # Inputs: FTP_HOST, FTP_PORT, FTP_USER, FTP_PASS.
+          ftp_settings() {
+            printf '%s\n' \
+              "set net:timeout 30" \
+              "set net:max-retries 5" \
+              "set net:reconnect-interval-base 3" \
+              "set net:reconnect-interval-multiplier 1" \
+              "set dns:fatal-timeout 15" \
+              "set ftp:passive-mode true" \
+              "set ssl:verify-certificate no" \
+              "set file:charset UTF-8" \
+              "set xfer:clobber true" \
+              "set cache:enable false" \
+              "set cmd:verify-path-cached true" \
+              "set cmd:fail-exit false"
+          }
 
-          # Reads lftp commands on stdin; $1 is cmd:fail-exit.
-          lftp_run() {
+          # An argument in lftp double quotes.
+          ftp_quote() { local s="${1//\\/\\\\}"; printf '"%s"' "${s//\"/\\\"}"; }
+
+          ftp_start() {
+            local s="$1" fd
+            rm -rf "${s:?}"; mkdir -p "$s"; mkfifo "$s/in"
+            exec {fd}<>"$s/in"
+            lftp -u "${FTP_USER:?FTP_USER is not set},${FTP_PASS:-}" -p "${FTP_PORT:-21}" "${FTP_HOST:?FTP_HOST is not set}" \
+              <&"$fd" >>"$s/out" 2>>"$s/err" &
+            echo "$!" > "$s/pid"
+            disown
+            ftp_settings >&"$fd"
+            exec {fd}>&-
+          }
+
+          # Runs the commands from stdin in the session directory $1 for at most $2 seconds (0 - no limit).
+          # Returns the status of the last command, 124 when the session gave no answer and was dropped.
+          ftp_run() {
+            local s="$1" limit="$2" id pid rc="" end cmds
+            cmds="$(grep -v '^$' || true)"
+            pid="$(cat "$s/pid" 2>/dev/null || true)"
+            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then ftp_start "$s"; pid="$(cat "$s/pid")"; fi
+            id="GT_END_$RANDOM$RANDOM"
+            : > "$s/out"; : > "$s/err"
+            printf '%s && echo %s 0 || echo %s 1\n' "$cmds" "$id" "$id" > "$s/cmds"
+            printf 'source "%s"\n' "$s/cmds" 1<>"$s/in"
+            end=$(( SECONDS + limit ))
+            while :; do
+              rc="$(tail -c 100 "$s/out" | sed -n "s/.*$id \([01]\)\$/\1/p")"
+              [ -z "$rc" ] || break
+              if ! kill -0 "$pid" 2>/dev/null; then
+                echo "Fatal error: lftp ended before the commands did" >> "$s/err"; rc=124; break
+              fi
+              if [ "$limit" -gt 0 ] && [ "$SECONDS" -ge "$end" ]; then
+                echo "Fatal error: no answer from the server in ${limit}s" >> "$s/err"; rc=124; break
+              fi
+              sleep 0.1
+            done
+            sed -e "/^$id [01]\$/d" -e "s/$id [01]\$//" "$s/out"
+            cat "$s/err" >&2
+            [ "$rc" != 124 ] || ftp_close "$s"
+            return "$rc"
+          }
+
+          ftp_close() {
+            local s="$1" pid
+            pid="$(cat "$s/pid" 2>/dev/null || true)"
+            [ -z "$pid" ] || kill -9 "$pid" 2>/dev/null || true
+            rm -rf "${s:?}"
+          }
+
+          # Handles every line of the list $3 over $2 sessions kept in the directory $1. The rest of the
+          # arguments is a command that turns a file with lines into lftp commands ending in
+          # '&& echo GT_OK <line>'. Lines without that marker go to $4; lftp output is in $1/out and $1/err.
+          ftp_each() {
+            local dir="$1" jobs="$2" list="$3" left="$4" c pid i=0 pids=()
+            shift 4
+            mkdir -p "$dir"; rm -f "$dir"/chunk_*
+            : > "$dir/out"; : > "$dir/err"; : > "$left"
+            [ -s "$list" ] || return 0
+            split -n "r/$jobs" "$list" "$dir/chunk_"
+            for c in "$dir"/chunk_??; do
+              [ -s "$c" ] || continue
+              i=$(( i + 1 ))
+              { "$@" "$c"; echo "echo GT_DONE"; } > "$c.cmds"
+              ftp_run "$dir/s$i" 0 < "$c.cmds" > "$c.out" 2> "$c.err" &
+              pids+=("$!")
+            done
+            for pid in "${pids[@]}"; do wait "$pid" || true; done
+            cat "$dir"/chunk_*.out > "$dir/out"
+            cat "$dir"/chunk_*.err > "$dir/err"
+            sed -n 's/^GT_OK //p' "$dir/out" | LC_ALL=C sort -u > "$dir/ok"
+            LC_ALL=C comm -23 <(LC_ALL=C sort -u "$list") "$dir/ok" > "$left"
+          }
+
+          ftp_close_all() {
+            local s
+            for s in "$1"/s[0-9]*; do [ ! -d "$s" ] || ftp_close "$s"; done
+          }
+          # <<< .github/snippets/ftp-session.sh
+
+          FTP_HOST="$DEPLOY_HOST" FTP_PORT="$DEPLOY_PORT" FTP_USER="$DEPLOY_USER" FTP_PASS="$DEPLOY_KEY"
+          trap 'ftp_close_all "$W/ftp"' EXIT
+
+          # A mirror from stdin in an lftp of its own: it opens its connections itself and prints the
+          # files as they go.
+          lftp_mirror() {
             {
+              ftp_settings
               printf '%s\n' \
-                "set net:timeout 30" \
-                "set net:max-retries 3" \
-                "set net:reconnect-interval-base 5" \
-                "set net:reconnect-interval-multiplier 1" \
-                "set ftp:passive-mode true" \
-                "set ssl:verify-certificate no" \
+                "set cache:enable true" \
                 "set ftp:list-options -a" \
-                "set file:charset UTF-8" \
-                "set cmd:fail-exit $1"
+                "set cmd:fail-exit true"
               cat
               echo "quit"
             } | lftp -u "$DEPLOY_USER,$DEPLOY_KEY" -p "$DEPLOY_PORT" "$DEPLOY_HOST"
@@ -2851,24 +3081,6 @@ jobs:
             ' "$1"
           }
 
-          # Runs one operation for every path of a list over JOBS connections and writes the paths
-          # without a GT_OK marker to $3: a session that died mid-chunk leaves its rest there too.
-          ftp_parallel() {
-            local op="$1" list="$2" left="$3" c pid pids=()
-            : > "$left"
-            [ -s "$list" ] || return 0
-            rm -f "$W"/chunk_*
-            split -n "r/$JOBS" "$list" "$W/chunk_"
-            for c in "$W"/chunk_*; do
-              [ -s "$c" ] || continue
-              ftp_cmds "$op" "$c" | lftp_run false > "$c.out" 2> "$c.err" &
-              pids+=($!)
-            done
-            for pid in "${pids[@]}"; do wait "$pid" || true; done
-            cat "$W"/chunk_*.out | sed -n 's/^GT_OK //p' | LC_ALL=C sort -u > "$W/ok"
-            LC_ALL=C comm -23 <(LC_ALL=C sort -u "$list") "$W/ok" > "$left"
-          }
-
           # Up to 3 rounds of put or rm; a round retries only what the previous one did not confirm.
           # What is left after the last round goes to FAILED_FILE.
           ftp_rounds() {
@@ -2880,16 +3092,16 @@ jobs:
                 # Directories first: parallel puts into a missing directory would fail. A directory
                 # that cannot be made shows up as a failed put.
                 leaf_dirs "$W/left" > "$W/dirs"
-                ftp_parallel mkdir "$W/dirs" "$W/dirs_left"
+                ftp_each "$W/ftp" "$JOBS" "$W/dirs" "$W/dirs_left" ftp_cmds mkdir
               fi
-              ftp_parallel "$op" "$W/left" "$W/left_next"
+              ftp_each "$W/ftp" "$JOBS" "$W/left" "$W/left_next" ftp_cmds "$op"
               mv "$W/left_next" "$W/left"
               if ! [ -s "$W/left" ]; then
                 echo "FTP $op: done in round $round."
                 return 0
               fi
               echo "::warning::FTP $op round $round/3: $(wc -l < "$W/left" | tr -d ' ') file(s) not confirmed. lftp errors:"
-              cat "$W"/chunk_*.err 2>/dev/null || true
+              cat "$W/ftp/err"
             done
             if [ "$op" = rm ]; then sed 's/^/(delete) /' "$W/left"; else cat "$W/left"; fi >> "$FAILED_FILE"
           }
@@ -2905,14 +3117,14 @@ jobs:
             fi
             # The deploy lock may sit inside DEPLOY_PATH: --delete must not take it away mid-deploy.
             if [ -n "${LK_EXCLUDE:-}" ]; then
-              GIT_EX="$GIT_EX -x $(lq "^$(printf '%s' "$LK_EXCLUDE" | sed 's/[][\\.*^$+?(){}|]/\\&/g')/")"
+              GIT_EX="$GIT_EX -x $(ftp_quote "^$(printf '%s' "$LK_EXCLUDE" | sed 's/[][\\.*^$+?(){}|]/\\&/g')/")"
             fi
 
             MIRRORED=false
             for attempt in 1 2 3; do
               echo "FTP mirror attempt $attempt/3 over $JOBS connection(s)..."
-              if printf '%s\n' "mirror -R --no-perms --parallel=$JOBS --verbose $GIT_EX $DELETE $(lq "$DEPLOY_LOCAL_DIR") $(lq "$DEPLOY_PATH")" \
-                   | lftp_run true; then
+              if printf '%s\n' "mirror -R --no-perms --parallel=$JOBS --verbose $GIT_EX $DELETE $(ftp_quote "$DEPLOY_LOCAL_DIR") $(ftp_quote "$DEPLOY_PATH")" \
+                   | lftp_mirror; then
                 MIRRORED=true
                 break
               fi
@@ -3135,6 +3347,8 @@ jobs:
           set -euo pipefail
           # shellcheck source=/dev/null
           . "$LK_LIB"
+          trap lk_ftp_close EXIT
+          lk_ftp_open
           lk_mark_state ok
           lk_stop_heartbeat
           lk_release_all
@@ -3149,8 +3363,10 @@ jobs:
             # shellcheck source=/dev/null
             . "$LK_LIB"
             lk_stop_heartbeat
+            lk_ftp_open
             lk_mark_state failed running
             lk_release_all
+            lk_ftp_close
             if [ -s "$RUNNER_TEMP/deploy_lock_heartbeat.log" ]; then
               echo "=== Deploy lock heartbeat ==="
               cat "$RUNNER_TEMP/deploy_lock_heartbeat.log"

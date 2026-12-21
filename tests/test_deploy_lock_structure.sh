@@ -76,7 +76,7 @@ if has_f "$blk" 'FTP deploy is incomplete' && has_f "$blk" 'exit 1'; then
 else
   fail "«$s» падает, если файлы не залиты после всех попыток"
 fi
-for want in 'DEPLOY_FTP_PARALLEL' 'split -n "r/$JOBS"' 'set file:charset UTF-8' 'GT_OK' '--parallel=$JOBS'; do
+for want in 'DEPLOY_FTP_PARALLEL' 'ftp_each "$W/ftp" "$JOBS"' 'set file:charset UTF-8' 'GT_OK' '--parallel=$JOBS'; do
   if has_f "$blk" "$want"; then pass "«$s» содержит $want"; else fail "«$s» содержит $want"; fi
 done
 if has "$CD" "^      DEPLOY_FTP_PARALLEL: "; then

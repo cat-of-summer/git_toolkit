@@ -79,21 +79,46 @@ lk__ssh() {
   return "$rc"
 }
 
+# FTP goes through ftp-session.sh. lk_ftp_open keeps one session for the shell; without it every
+# operation connects anew.
+lk_ftp_open() {
+  if [ "$LK_TRANSPORT" = ftp ] && [ -z "${LK_FTP_SESSION:-}" ]; then LK_FTP_SESSION="$(mktemp -d)"; fi
+}
+
+lk_ftp_close() {
+  if [ -n "${LK_FTP_SESSION:-}" ]; then ftp_close "$LK_FTP_SESSION"; LK_FTP_SESSION=""; fi
+}
+
 lk__ftp() {
-  local guard=()
-  command -v timeout >/dev/null 2>&1 && guard=(timeout -k 5 "${LK_FTP_OP_TIMEOUT:-90}")
-  {
-    printf '%s\n' \
-      "set net:timeout 30" \
-      "set net:max-retries ${LK_FTP_RETRIES:-2}" \
-      "set net:reconnect-interval-base 3" \
-      "set dns:fatal-timeout 15" \
-      "set ftp:passive-mode true" \
-      "set ssl:verify-certificate no" \
-      "set file:charset UTF-8"
-    cat
-    echo "quit"
-  } | "${guard[@]}" lftp -u "${LK_FTP_USER:?LK_FTP_USER is not set},${LK_FTP_PASS:-}" -p "${LK_FTP_PORT:-21}" "${LK_FTP_HOST:?LK_FTP_HOST is not set}"
+  local s="${LK_FTP_SESSION:-}" rc=0
+  # shellcheck disable=SC2034  # read by ftp_run
+  local FTP_HOST="${LK_FTP_HOST:-}" FTP_PORT="${LK_FTP_PORT:-21}" FTP_USER="${LK_FTP_USER:-}" FTP_PASS="${LK_FTP_PASS:-}"
+  [ -n "$s" ] || s="$(mktemp -d)"
+  ftp_run "$s" "${LK_FTP_OP_TIMEOUT:-90}" || rc=$?
+  [ -n "${LK_FTP_SESSION:-}" ] || ftp_close "$s"
+  return "$rc"
+}
+
+# lk__ftp for the commands on stdin, up to $1 times while the connection gets lost: more than once
+# only for what is safe to repeat. $2: "all" logs every failure, "lost" - only a lost connection.
+lk__ftp_do() {
+  local tries="$1" say="$2" cmds out="" err lost try=1 rc
+  cmds="$(cat)"; err="$(mktemp)"
+  [ "${LK_FTP_TRIES:-3}" -ge "$tries" ] || tries="$LK_FTP_TRIES"
+  while :; do
+    rc=0; out="$(printf '%s\n' "$cmds" | lk__ftp 2>"$err")" || rc=$?
+    [ "$rc" -ne 0 ] || break
+    lost=false; if grep -q 'Fatal error' "$err"; then lost=true; fi
+    if [ "$lost" = true ] || [ "$say" = all ]; then
+      lk_log "Deploy lock: FTP '${cmds%%$'\n'*}' failed (attempt $try/$tries): $(tr -d '\r' < "$err" | tr '\n' ' ')"
+    fi
+    if [ "$lost" != true ] || [ "$try" -ge "$tries" ]; then break; fi
+    try=$(( try + 1 ))
+    lk_sleep "${LK_FTP_PAUSE:-5}"
+  done
+  rm -f "$err"
+  printf '%s\n' "$out"
+  return "$rc"
 }
 
 lk__ftp_path() { printf '"%s"' "$(printf '%s/%s' "$(lk_base)" "$1" | sed 's/[\\"]/\\&/g')"; }
@@ -103,8 +128,8 @@ lk__ftp_path() { printf '"%s"' "$(printf '%s/%s' "$(lk_base)" "$1" | sed 's/[\\"
 lk__ftp_make_base() {
   local rc=0 dir state
   dir="$(lk__ftp_path .)"; dir="${dir%/.\"}\""; state="$(lk__ftp_path state)"
-  LK_FTP_REPLY="$(printf 'mkdir -p %s\nchmod 777 %s\nchmod 777 %s\ncd %s\n' "$state" "$dir" "$state" "$state" \
-    | LK_FTP_RETRIES=5 LK_FTP_OP_TIMEOUT="${LK_FTP_BASE_TIMEOUT:-120}" lk__ftp 2>&1)" || rc=$?
+  LK_FTP_REPLY="$(printf 'mkdir -p %s\nchmod 777 %s\nchmod 777 %s\ncd %s && cd ~\n' "$state" "$dir" "$state" "$state" \
+    | LK_FTP_OP_TIMEOUT="${LK_FTP_BASE_TIMEOUT:-120}" lk__ftp 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] || return 0
   LK_FTP_REPLY="$(printf '%s\n' "$LK_FTP_REPLY" | tr -d '\r' | grep -v '^chmod: ' | tr '\n' ' ')"
   [ -n "${LK_FTP_REPLY// /}" ] || LK_FTP_REPLY="no reply from the server (exit $rc)"
@@ -130,7 +155,7 @@ lk__ftp_ensure_base() {
     [ "$try" -lt "$tries" ] || return 2
     lk_log "Deploy lock: no usable answer from the FTP server for '$(lk_base)' (attempt $try/$tries): $LK_FTP_REPLY"
     try=$(( try + 1 ))
-    lk_sleep "${LK_FTP_PAUSE:-10}"
+    lk_sleep "${LK_FTP_PAUSE:-5}"
   done
 }
 
@@ -197,11 +222,11 @@ lkt_mkdir() {
     local) lk__fs_mkdir "$(lk_base)" "$1" ;;
     ssh)   lk__ssh lk__fs_mkdir "$1" ;;
     ftp)
-      if printf 'mkdir %s\n' "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1; then
+      if printf 'mkdir %s\n' "$(lk__ftp_path "$1")" | lk__ftp_do 1 lost >/dev/null; then
         printf 'chmod 777 %s\n' "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1 || true
         return 0
       fi
-      if printf 'cd %s\n' "$(lk__ftp_path state)" | lk__ftp >/dev/null 2>&1; then return 1; fi
+      if printf 'cd %s && cd ~\n' "$(lk__ftp_path state)" | lk__ftp_do 3 lost >/dev/null; then return 1; fi
       return 2
       ;;
   esac
@@ -211,7 +236,7 @@ lkt_read() {
   case "$LK_TRANSPORT" in
     local) lk__fs_read "$(lk_base)" "$1" ;;
     ssh)   lk__ssh lk__fs_read "$1" ;;
-    ftp)   printf 'cat %s\n' "$(lk__ftp_path "$1")" | lk__ftp 2>/dev/null ;;
+    ftp)   printf 'cat %s\n' "$(lk__ftp_path "$1")" | lk__ftp_do 3 lost ;;
   esac
 }
 
@@ -224,7 +249,7 @@ lkt_write() {
     ftp)
       tmp="$(mktemp)"
       printf '%s' "$LK__DATA" > "$tmp"
-      printf 'put %s -o %s\n' "$tmp" "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1 || rc=$?
+      printf 'put %s -o %s\n' "$tmp" "$(lk__ftp_path "$1")" | lk__ftp_do 3 all >/dev/null || rc=$?
       rm -f "$tmp"
       return "$rc"
       ;;
@@ -235,7 +260,7 @@ lkt_rename() {
   case "$LK_TRANSPORT" in
     local) lk__fs_rename "$(lk_base)" "$1" "$2" ;;
     ssh)   lk__ssh lk__fs_rename "$1" "$2" ;;
-    ftp)   printf 'mv %s %s\n' "$(lk__ftp_path "$1")" "$(lk__ftp_path "$2")" | lk__ftp >/dev/null 2>&1 ;;
+    ftp)   printf 'mv %s %s\n' "$(lk__ftp_path "$1")" "$(lk__ftp_path "$2")" | lk__ftp_do 1 all >/dev/null ;;
   esac
 }
 
@@ -247,8 +272,8 @@ lkt_rmtree() {
       {
         [ -n "${2:-}" ] && printf 'rm -f %s\n' "$(lk__ftp_path "$1/beat.$2")"
         printf 'rm -f %s\nrmdir %s\n' "$(lk__ftp_path "$1/owner")" "$(lk__ftp_path "$1")"
-      } | lk__ftp >/dev/null 2>&1 && return 0
-      printf 'rm -r -f %s\n' "$(lk__ftp_path "$1")" | lk__ftp >/dev/null 2>&1
+      } | lk__ftp_do 1 lost >/dev/null && return 0
+      printf 'rm -r -f %s\n' "$(lk__ftp_path "$1")" | lk__ftp_do 3 all >/dev/null
       ;;
   esac
 }
@@ -396,6 +421,11 @@ lk__beat_once() {
 
 lk_heartbeat() {
   local seq=0 fails=0 start rc
+  # Its own session: the one of the parent shell is busy with other commands. A lost beat is worth
+  # less than the next one on time, so no long waits and no repeats here.
+  LK_FTP_SESSION=""
+  local LK_FTP_OP_TIMEOUT=25 LK_FTP_TRIES=1
+  if [ "$LK_TRANSPORT" = ftp ]; then lk_ftp_open; trap lk_ftp_close EXIT; fi
   start="$(lk_now)"
   while :; do
     lk_sleep "$LK_BEAT"
